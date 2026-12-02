@@ -27,11 +27,35 @@ async function boundedStdin() {
     chunks.push(bytes);
   }
   if (total === 0) throw new TypeError('empty input');
-  return Buffer.concat(chunks, total).toString('utf8');
+  // Reject malformed UTF-8 instead of silently replacing invalid bytes.
+  return new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(Buffer.concat(chunks, total));
+}
+
+// JSON.parse validates syntax, but accepts repeated member names. Check the
+// original, already syntax-validated text before using the parsed object.
+// The bounded token scan ignores braces inside strings and compares decoded
+// names within each object independently (including escaped equivalents).
+function parseUniqueJson(text) {
+  const parsed = JSON.parse(text);
+  const stack = [];
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g;
+  for (const match of text.matchAll(tokens)) {
+    const token = match[0];
+    if (token === '{') stack.push(new Set());
+    else if (token === '[') stack.push(null);
+    else if (token === '}' || token === ']') stack.pop();
+    else if (/^[ \t\r\n]*:/.test(text.slice(match.index + token.length))) {
+      const keys = stack.at(-1);
+      const key = JSON.parse(token);
+      if (!(keys instanceof Set) || keys.has(key)) throw new TypeError('ambiguous JSON member');
+      keys.add(key);
+    }
+  }
+  return parsed;
 }
 
 try {
-  const request = JSON.parse(await boundedStdin());
+  const request = parseUniqueJson(await boundedStdin());
   if (!plainObject(request)) throw new TypeError('request object required');
   if (Object.keys(request).some(key => !INPUT_FIELDS.has(key))) {
     throw new TypeError('unknown request field');
