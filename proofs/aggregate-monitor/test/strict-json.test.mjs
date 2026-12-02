@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 
 const cli = fileURLToPath(new URL('../tools/compare-manual.mjs', import.meta.url));
 const observation = {
@@ -68,4 +71,35 @@ test('retain exact byte cap',()=>{
   const padding = Buffer.alloc(16384-bytes.length,0x20);
   assert.equal(invoke(Buffer.concat([bytes,padding])).status,0);
   held(Buffer.concat([bytes,padding,Buffer.from(' ')]));
+});
+
+// Substitute only the downstream comparator in a disposable copy. Production
+// schema validation would otherwise reject U+FFFD and mask a nonfatal decoder.
+test('strict UTF-8 rejects malformed bytes independently of schema validation', t=>{
+  const dir = mkdtempSync(join(tmpdir(),'ldw-strict-utf8-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  mkdirSync(join(dir,'src'));
+  mkdirSync(join(dir,'tools'));
+  const isolated = join(dir,'tools','compare-manual.mjs');
+  copyFileSync(cli,isolated);
+  writeFileSync(join(dir,'src','aggregate-monitor.mjs'),
+    'export function compareAggregateObservations(previous,current) { return {value:current.locationKey}; }\n');
+  const marker = observation.locationKey;
+  const offset = raw.indexOf(marker);
+  assert.notEqual(offset,-1);
+  const prefix = Buffer.from(raw.slice(0,offset));
+  const suffix = Buffer.from(raw.slice(offset+marker.length));
+  const call = bytes=>spawnSync(process.execPath,[isolated],{
+    input:Buffer.concat([prefix,bytes,suffix]),encoding:'utf8',timeout:4000,maxBuffer:65536,
+    env:{PATH:process.env.PATH}
+  });
+  const valid = call(Buffer.from('fictional-é'));
+  assert.equal(valid.status,0,valid.stderr);
+  assert.deepEqual(JSON.parse(valid.stdout),{value:'fictional-é'});
+  for (const bytes of [[0xff],[0xc2],[0xc0,0xaf],[0xed,0xa0,0x80],[0xf4,0x90,0x80,0x80],[0x80]]) {
+    const result = call(Buffer.from(bytes));
+    assert.equal(result.status,2,`malformed bytes ${bytes.join(',')}`);
+    assert.equal(result.stdout,'');
+    assert.equal(result.stderr,'AGGREGATE_INPUT_HOLD\n');
+  }
 });
